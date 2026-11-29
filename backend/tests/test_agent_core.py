@@ -13,7 +13,7 @@ from backend.evaluation import run_evaluation_suite
 from backend.agent import SessionCoordinator, tool_signature
 from backend import main
 from backend.main import app
-from backend.schemas import AuthEvent
+from backend.schemas import ActionResultEvent, AuthEvent
 from backend.settings import Settings
 from backend.security import redact_for_llm, redact_url_for_llm, is_allowed_websocket_origin, validate_element_navigation, validate_navigation_url
 from fastapi.testclient import TestClient
@@ -24,6 +24,17 @@ main.settings.auth_required = False
 
 
 class AgentCoreTests(unittest.TestCase):
+    def test_action_result_accepts_screenshot_pair(self):
+        event = ActionResultEvent.model_validate({
+            "type": "action_result",
+            "status": "success",
+            "screenshot_before": "data:image/jpeg;base64,before",
+            "screenshot_after": "data:image/jpeg;base64,after",
+        })
+
+        self.assertEqual(event.screenshot_before, "data:image/jpeg;base64,before")
+        self.assertEqual(event.screenshot_after, "data:image/jpeg;base64,after")
+
     def test_format_dom_includes_rich_metadata(self):
         coordinator = SessionCoordinator(websocket=None)
         text = coordinator.format_dom_for_llm([

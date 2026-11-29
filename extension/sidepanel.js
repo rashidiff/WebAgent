@@ -39,6 +39,7 @@ const TAB_LEVEL_ACTIONS = new Set(["navigate", "back", "forward", "reload"]);
 const NAVIGATION_SETTLE_DELAY_MS = 900;
 const NAVIGATION_TIMEOUT_MS = 8000;
 const HISTORY_PAGE_SIZE = 10;
+const MAX_ACTION_RESULT_BYTES = 450_000;
 
 // Setup WebSocket Connection
 function connectWS() {
@@ -104,9 +105,9 @@ function connectWS() {
           const response = await executeAgentAction(tab, data);
           
           if (response && response.status === 'success') {
-            sendResult(data, { status: "success", dom_tree: response.dom_tree, page_text: response.page_text || null });
+            sendResult(data, resultPayload(response, "success"));
           } else {
-            sendResult(data, { status: "error", error: response ? response.error : "Unknown error in page interaction" });
+            sendResult(data, resultPayload(response, "error", response ? response.error : "Unknown error in page interaction"));
           }
         } catch (err) {
           console.warn("Direct messaging failed, trying to inject content script and retry...", err);
@@ -114,9 +115,9 @@ function connectWS() {
             await injectContentScript(tab.id);
             const response = await executeAgentAction(tab, data);
             if (response && response.status === 'success') {
-              sendResult(data, { status: "success", dom_tree: response.dom_tree, page_text: response.page_text || null });
+              sendResult(data, resultPayload(response, "success"));
             } else {
-              sendResult(data, { status: "error", error: response ? response.error : "Execution error after injection" });
+              sendResult(data, resultPayload(response, "error", response ? response.error : "Execution error after injection"));
             }
           } catch (injectErr) {
             sendResult(data, { status: "error", error: `Script injection failed: ${injectErr.message}` });
@@ -451,7 +452,7 @@ function requestActionApproval(data) {
 
 async function executeAgentAction(tab, data) {
   const captureScreenshots = data.capture_screenshots === true;
-  const screenshotBefore = captureScreenshots ? await captureVisibleScreenshot() : null;
+  const screenshotBefore = captureScreenshots ? await captureVisibleScreenshot(tab.windowId) : null;
   let response = null;
 
   if (TAB_LEVEL_ACTIONS.has(data.action)) {
@@ -473,7 +474,7 @@ async function executeAgentAction(tab, data) {
     });
   }
 
-  const screenshotAfter = captureScreenshots ? await captureVisibleScreenshot() : null;
+  const screenshotAfter = captureScreenshots ? await captureVisibleScreenshot(tab.windowId) : null;
   return {
     ...(response || {}),
     screenshot_before: screenshotBefore,
@@ -481,13 +482,13 @@ async function executeAgentAction(tab, data) {
   };
 }
 
-function captureVisibleScreenshot() {
+function captureVisibleScreenshot(windowId) {
   return new Promise((resolve) => {
     if (!chrome.tabs || typeof chrome.tabs.captureVisibleTab !== "function") {
       resolve(null);
       return;
     }
-    chrome.tabs.captureVisibleTab(null, { format: "jpeg", quality: 55 }, (dataUrl) => {
+    chrome.tabs.captureVisibleTab(windowId, { format: "jpeg", quality: 55 }, (dataUrl) => {
       if (chrome.runtime.lastError) {
         console.warn("Screenshot capture failed:", chrome.runtime.lastError.message);
         resolve(null);
@@ -563,15 +564,32 @@ function delay(ms) {
 // Send execution results back to backend WebSocket
 function sendResult(actionContext, payload) {
   if (socket && socket.readyState === WebSocket.OPEN) {
-    appendTimeline(payload.status === "success" ? "result" : "error", payload.error || "Action completed");
-    socket.send(JSON.stringify({
+    const message = {
       type: "action_result",
       run_id: actionContext.run_id,
       action_id: actionContext.action_id,
       capability_token: actionContext.capability_token,
       ...payload
-    }));
+    };
+    if (new TextEncoder().encode(JSON.stringify(message)).byteLength > MAX_ACTION_RESULT_BYTES) {
+      delete message.screenshot_before;
+      delete message.screenshot_after;
+      message.screenshot_error = "Screenshots omitted because the action result exceeded the WebSocket payload limit.";
+    }
+    appendTimeline(payload.status === "success" ? "result" : "error", payload.error || "Action completed");
+    socket.send(JSON.stringify(message));
   }
+}
+
+function resultPayload(response, status, error = null) {
+  return {
+    status,
+    dom_tree: response && response.dom_tree,
+    page_text: response && response.page_text ? response.page_text : null,
+    screenshot_before: response && response.screenshot_before,
+    screenshot_after: response && response.screenshot_after,
+    ...(error ? { error } : {})
+  };
 }
 
 function sendApprovalResponse(actionContext, approved) {
